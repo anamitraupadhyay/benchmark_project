@@ -1,0 +1,26 @@
+# Binaries/Executables
+bombard
+go-server-safe
+go-server-unsafe
+
+# Java / Maven
+target/
+dependency-reduced-pom.xml
+*.class
+*.jar
+
+# C# / .NET
+bin/
+obj/
+bin_safe/
+bin_frank/
+
+# Logs & Temps
+*.log
+*.tmp
+*.cache
+
+# System / OS / IDE
+.DS_Store
+.idea/
+.vscode/
