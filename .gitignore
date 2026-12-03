@@ -2,6 +2,11 @@
 bombard
 go-server-safe
 go-server-unsafe
+go-spmc-safe
+go-spmc-unsafe
+*.exe
+bin_safe_win/
+bin_frank_win/
 
 # Java / Maven
 target/
@@ -19,6 +24,11 @@ bin_frank/
 *.log
 *.tmp
 *.cache
+*.jsonl
+*.tar.gz
+.m2_cache/
+Antigravity.tar.gz
+kotlin_servers/dependency-reduced-pom.xml
 
 # System / OS / IDE
 .DS_Store
