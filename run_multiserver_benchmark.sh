@@ -31,8 +31,19 @@ echo "  BUILDING ALL SERVERS & MULTI-PROTOCOL BENCHMARK CLIENT  "
 echo "=========================================================="
 dotnet build csharp_kestrel_oop/csharp_kestrel_oop.csproj -c Release -v q
 dotnet build csharp_kestrel_native/csharp_kestrel_native.csproj -c Release -v q
+dotnet build csharp_httpsys_oop/csharp_httpsys_oop.csproj -c Release -v q
+dotnet build csharp_httpsys_native/csharp_httpsys_native.csproj -c Release -v q
 dotnet build bench_client/bench_client.csproj -c Release -v q
 mvn -o -f kotlin_servers/pom.xml -Dmaven.repo.local=.m2_cache package -q
+
+OS_KERNEL="$(uname -s 2>/dev/null || echo Linux)"
+IS_WINDOWS_HOST=0
+if [[ "$OS_KERNEL" == MINGW* || "$OS_KERNEL" == MSYS* || "$OS_KERNEL" == CYGWIN* ]]; then
+    IS_WINDOWS_HOST=1
+else
+    IS_WINDOWS_HOST=0
+    echo "[OS Check] Non-Windows OS detected ($OS_KERNEL): C# HTTP.sys OOP & NativeAlloc will be skipped."
+fi
 
 CLIENT="./bench_client/bin/Release/net10.0/bench_client"
 JAR="kotlin_servers/target/kotlin-netty-benchmark-1.0-SNAPSHOT.jar"
@@ -53,7 +64,7 @@ run_spmc_server() {
     shift 5
     "$@" >"$LOG" 2>&1 &
     ACTIVE_PID=$!
-    wait_for_port "$P1" || { echo "Server $NAME failed to bind :$P1"; cat "$LOG"; exit 1; }
+    wait_for_port "$P1" || { echo "Server $NAME failed to bind :$P1"; cat "$LOG"; kill "$ACTIVE_PID" 2>/dev/null || true; ACTIVE_PID=""; return 1; }
     "$CLIENT" stress "$NAME" "$P1" "$P2" "$P3" "$DURATION" "$CONCURRENCY" "$JSONL_OUT"
     kill "$ACTIVE_PID" 2>/dev/null || true
     wait "$ACTIVE_PID" 2>/dev/null || true
@@ -91,6 +102,8 @@ SPMC_NAMES=(
     "Java Netty SPMC"
     "Go SPMC Safe"
     "Go SPMC Unsafe"
+    "C# HTTP.sys OOP"
+    "C# HTTP.sys NativeAlloc"
 )
 
 run_spmc_by_idx() {
@@ -103,6 +116,20 @@ run_spmc_by_idx() {
         4) run_spmc_server "Java Netty SPMC" 9085 9185 9445 "/tmp/r${ROUND}_java_spmc.log" java -Xms512m -Xmx2g -cp "$JAR" com.example.java.JavaNettySpmcServer 9085 9185 9445 ;;
         5) run_spmc_server "Go SPMC Safe" 9086 9186 9446 "/tmp/r${ROUND}_go_safe.log" ./go-spmc-safe 9086 9186 9446 ;;
         6) run_spmc_server "Go SPMC Unsafe" 9087 9187 9447 "/tmp/r${ROUND}_go_unsafe.log" ./go-spmc-unsafe 9087 9187 9447 ;;
+        7)
+            if [ "$IS_WINDOWS_HOST" -eq 1 ]; then
+                run_spmc_server "C# HTTP.sys OOP" 9088 0 9448 "/tmp/r${ROUND}_cs_httpsys_oop.log" ./csharp_httpsys_oop/bin/Release/net10.0/csharp_httpsys_oop 9088 9448 || echo "  [SKIP] C# HTTP.sys OOP failed to bind (needs Windows Admin/URLACL)."
+            else
+                echo "  [SKIP] C# HTTP.sys OOP (Round $ROUND): HTTP.sys is Windows-only ($OS_KERNEL)."
+            fi
+            ;;
+        8)
+            if [ "$IS_WINDOWS_HOST" -eq 1 ]; then
+                run_spmc_server "C# HTTP.sys NativeAlloc" 9089 0 9449 "/tmp/r${ROUND}_cs_httpsys_native.log" ./csharp_httpsys_native/bin/Release/net10.0/csharp_httpsys_native 9089 9449 || echo "  [SKIP] C# HTTP.sys NativeAlloc failed to bind (needs Windows Admin/URLACL)."
+            else
+                echo "  [SKIP] C# HTTP.sys NativeAlloc (Round $ROUND): HTTP.sys is Windows-only ($OS_KERNEL)."
+            fi
+            ;;
     esac
 }
 
@@ -122,8 +149,8 @@ for ROUND in $(seq 1 "$RUNS"); do
     echo "##########################################################"
     echo "  ROUND $ROUND / $RUNS (Rotated Server Order)             "
     echo "##########################################################"
-    for OFFSET in 0 1 2 3 4 5 6; do
-        IDX=$(( (OFFSET + ROUND - 1) % 7 ))
+    for OFFSET in 0 1 2 3 4 5 6 7 8; do
+        IDX=$(( (OFFSET + ROUND - 1) % 9 ))
         run_spmc_by_idx "$IDX" "$ROUND"
     done
     for OFFSET in 0 1 2 3 4; do

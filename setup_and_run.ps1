@@ -115,6 +115,8 @@ Set-Location $RootDir
 Write-Host "`n[Build] Compiling C#, Kotlin, Java, and Go servers..." -ForegroundColor Green
 & dotnet build csharp_kestrel_oop\csharp_kestrel_oop.csproj -c Release -v q
 & dotnet build csharp_kestrel_native\csharp_kestrel_native.csproj -c Release -v q
+& dotnet build csharp_httpsys_oop\csharp_httpsys_oop.csproj -c Release -v q
+& dotnet build csharp_httpsys_native\csharp_httpsys_native.csproj -c Release -v q
 & dotnet build bench_client\bench_client.csproj -c Release -v q
 & dotnet publish csharp_safe\csharp_safe.csproj -c Release -o .\bin_safe_win --nologo -v q
 & dotnet publish csharp_frankenstein\csharp_frankenstein.csproj -c Release -o .\bin_frank_win --nologo -v q
@@ -168,13 +170,64 @@ function Invoke-SpmcTarget([string]$Name, [int]$P1, [int]$P2, [int]$P3, [string]
     Start-Sleep -Seconds 2
 }
 
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$HttpSysTlsOop = 0
+$HttpSysTlsNative = 0
+$HttpSysExtraArgsOop = @("--http-only")
+$HttpSysExtraArgsNative = @("--http-only")
+$canRunHttpSys = $false
+
+if ($isAdmin) {
+    try {
+        # Ensure URLACLs for 127.0.0.1 HTTP and HTTPS prefixes
+        $everyoneSid = "*S-1-1-0"
+        foreach ($url in @("http://127.0.0.1:9088/","https://127.0.0.1:9448/","http://127.0.0.1:9089/","https://127.0.0.1:9449/")) {
+            & netsh http delete urlacl url="$url" 2>$null | Out-Null
+            $null = & netsh http add urlacl url="$url" sddl="D:(A;;GX;;;WD)" 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                $null = & netsh http add urlacl url="$url" user="Everyone" 2>&1
+            }
+        }
+        $canRunHttpSys = $true
+
+        $existingCert = Get-ChildItem Cert:\LocalMachine\My |
+            Where-Object { $_.FriendlyName -eq "BenchHttpSysLocal" -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(1) } |
+            Select-Object -First 1
+        if (-not $existingCert) {
+            $existingCert = New-SelfSignedCertificate -DnsName "localhost","127.0.0.1" -CertStoreLocation "Cert:\LocalMachine\My" -FriendlyName "BenchHttpSysLocal"
+        }
+        $thumb = $existingCert.Thumbprint
+        $appGuid = "{7c8d3b21-1a4f-4a2b-9e6c-1234567890ab}"
+        $sslOk = $true
+        foreach ($p in @(9448, 9449)) {
+            & netsh http delete sslcert ipport="127.0.0.1:$p" 2>$null | Out-Null
+            $sslOut = & netsh http add sslcert ipport="127.0.0.1:$p" certhash="$thumb" appid="$appGuid" 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "[HTTP.sys] netsh sslcert failed on :$p ($sslOut)" -ForegroundColor Yellow
+                $sslOk = $false
+            }
+        }
+        if ($sslOk) {
+            $HttpSysTlsOop = 9448
+            $HttpSysTlsNative = 9449
+            $HttpSysExtraArgsOop = @()
+            $HttpSysExtraArgsNative = @()
+            Write-Host "[HTTP.sys] Bound URLACLs + TLS certificates for :9448 (OOP) and :9449 (NativeAlloc)." -ForegroundColor Green
+        }
+    } catch {
+        Write-Host "[HTTP.sys] TLS/URLACL setup warning ($_); HTTP.sys will fall back cleanly." -ForegroundColor Yellow
+    }
+} else {
+    Write-Host "[HTTP.sys] Non-Admin PowerShell: will attempt cleartext HTTP.sys (:9088 / :9089) and skip gracefully if URLACL denied. Run as Admin for full HTTPS/H2/gRPC." -ForegroundColor Yellow
+}
+
 for ($round = 1; $round -le $Runs; $round++) {
     Write-Host "`n##########################################################" -ForegroundColor Magenta
     Write-Host "  ROUND $round / $Runs (Rotated Server Order)             " -ForegroundColor Magenta
     Write-Host "##########################################################" -ForegroundColor Magenta
 
-    for ($offset = 0; $offset -lt 7; $offset++) {
-        $idx = ($offset + $round - 1) % 7
+    for ($offset = 0; $offset -lt 9; $offset++) {
+        $idx = ($offset + $round - 1) % 9
         switch ($idx) {
             0 { Invoke-SpmcTarget "C# Kestrel OOP" 9081 9181 9441 (Join-Path $RootDir "csharp_kestrel_oop\bin\Release\net10.0\csharp_kestrel_oop.exe") @("9081","9181","9441") "$env:TEMP\w_r${round}_oop.log" }
             1 { Invoke-SpmcTarget "C# Kestrel NativeAlloc" 9082 9182 9442 (Join-Path $RootDir "csharp_kestrel_native\bin\Release\net10.0\csharp_kestrel_native.exe") @("9082","9182","9442") "$env:TEMP\w_r${round}_nat.log" }
@@ -183,6 +236,20 @@ for ($round = 1; $round -le $Runs; $round++) {
             4 { Invoke-SpmcTarget "Java Netty SPMC" 9085 9185 9445 "java" @("-Xms512m","-Xmx2g","-cp",$JarPath,"com.example.java.JavaNettySpmcServer","9085","9185","9445") "$env:TEMP\w_r${round}_jav.log" }
             5 { Invoke-SpmcTarget "Go SPMC Safe" 9086 9186 9446 (Join-Path $RootDir "go-spmc-safe.exe") @("9086","9186","9446") "$env:TEMP\w_r${round}_gsafe.log" }
             6 { Invoke-SpmcTarget "Go SPMC Unsafe" 9087 9187 9447 (Join-Path $RootDir "go-spmc-unsafe.exe") @("9087","9187","9447") "$env:TEMP\w_r${round}_gunsafe.log" }
+            7 {
+                try {
+                    Invoke-SpmcTarget "C# HTTP.sys OOP" 9088 0 $HttpSysTlsOop (Join-Path $RootDir "csharp_httpsys_oop\bin\Release\net10.0\csharp_httpsys_oop.exe") (@("9088","$HttpSysTlsOop") + $HttpSysExtraArgsOop) "$env:TEMP\w_r${round}_hsoop.log"
+                } catch {
+                    Write-Host "[SKIP] C# HTTP.sys OOP (Round $round): $_" -ForegroundColor Yellow
+                }
+            }
+            8 {
+                try {
+                    Invoke-SpmcTarget "C# HTTP.sys NativeAlloc" 9089 0 $HttpSysTlsNative (Join-Path $RootDir "csharp_httpsys_native\bin\Release\net10.0\csharp_httpsys_native.exe") (@("9089","$HttpSysTlsNative") + $HttpSysExtraArgsNative) "$env:TEMP\w_r${round}_hsnat.log"
+                } catch {
+                    Write-Host "[SKIP] C# HTTP.sys NativeAlloc (Round $round): $_" -ForegroundColor Yellow
+                }
+            }
         }
     }
 }
@@ -194,7 +261,7 @@ if (Get-Command python3 -ErrorAction SilentlyContinue) {
 } else {
     Write-Host "`n=== AVERAGED MULTI-PROTOCOL SPMC RESULTS ($Runs RUNS) ===" -ForegroundColor Green
     $rows = Get-Content $JsonlOut | ForEach-Object { $_ | ConvertFrom-Json }
-    $servers = @("C# Kestrel OOP","C# Kestrel NativeAlloc","Kotlin Netty Port","Kotlin Performant","Java Netty SPMC","Go SPMC Safe","Go SPMC Unsafe")
+    $servers = @("C# Kestrel OOP","C# Kestrel NativeAlloc","C# HTTP.sys OOP","C# HTTP.sys NativeAlloc","Kotlin Netty Port","Kotlin Performant","Java Netty SPMC","Go SPMC Safe","Go SPMC Unsafe")
     $grouped = $rows | Group-Object workload
     $table = foreach ($g in $grouped) {
         $obj = [ordered]@{ "Protocol Workload" = $g.Name }

@@ -109,8 +109,39 @@ static async Task<bool> RunVerifyAsync(string name, int http1Port, int h2cPort, 
         return $"status={(int)resp.StatusCode} ver={resp.Version} chunkBytes={n}";
     });
 
+    async Task<bool> ProbeVerifyHttpAsync(string url, HttpVersion ver)
+    {
+        try
+        {
+            using var c = CreateHttpClient(ver);
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
+            using var resp = await c.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            return resp.IsSuccessStatusCode;
+        }
+        catch { return false; }
+    }
+
+    async Task<bool> ProbeVerifyWtAsync()
+    {
+        if (tlsQuicPort <= 0) return false;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
+            await using var wt = await WebTransportClient.ConnectAsync("127.0.0.1", tlsQuicPort, "/wt", cts.Token);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    bool verifyH2c = h2cPort > 0;
+    bool verifyTls = tlsQuicPort > 0 && (verifyH2c || await ProbeVerifyHttpAsync($"https://127.0.0.1:{tlsQuicPort}/spmc", HttpVersion.H11));
+    bool verifyH2Tls = verifyTls && (verifyH2c || await ProbeVerifyHttpAsync($"https://127.0.0.1:{tlsQuicPort}/spmc", HttpVersion.H20));
+    bool verifyH3 = verifyTls && (verifyH2c || await ProbeVerifyHttpAsync($"https://127.0.0.1:{tlsQuicPort}/spmc", HttpVersion.H30));
+    bool verifyWt = verifyH3 && (verifyH2c || await ProbeVerifyWtAsync());
+
     await Check("HTTP/1.1 TLS", async () =>
     {
+        if (!verifyTls) return "SKIP (TLS disabled/unavailable)";
         using var c = CreateHttpClient(HttpVersion.H11);
         using var resp = await c.GetAsync($"https://127.0.0.1:{tlsQuicPort}/spmc");
         resp.EnsureSuccessStatusCode();
@@ -120,6 +151,7 @@ static async Task<bool> RunVerifyAsync(string name, int http1Port, int h2cPort, 
 
     await Check("HTTP/2 cleartext (h2c)", async () =>
     {
+        if (!verifyH2c) return "SKIP (h2c unsupported on target)";
         using var c = CreateHttpClient(HttpVersion.H20);
         using var resp = await c.GetAsync($"http://127.0.0.1:{h2cPort}/spmc");
         resp.EnsureSuccessStatusCode();
@@ -129,6 +161,7 @@ static async Task<bool> RunVerifyAsync(string name, int http1Port, int h2cPort, 
 
     await Check("HTTP/2 TLS (h2)", async () =>
     {
+        if (!verifyH2Tls) return "SKIP (HTTP/2 TLS unavailable)";
         using var c = CreateHttpClient(HttpVersion.H20);
         using var resp = await c.GetAsync($"https://127.0.0.1:{tlsQuicPort}/spmc");
         resp.EnsureSuccessStatusCode();
@@ -138,6 +171,7 @@ static async Task<bool> RunVerifyAsync(string name, int http1Port, int h2cPort, 
 
     await Check("HTTP/3 (QUIC)", async () =>
     {
+        if (!verifyH3) return "SKIP (HTTP/3 QUIC unavailable)";
         using var c = CreateHttpClient(HttpVersion.H30);
         using var resp = await c.GetAsync($"https://127.0.0.1:{tlsQuicPort}/spmc");
         resp.EnsureSuccessStatusCode();
@@ -158,6 +192,7 @@ static async Task<bool> RunVerifyAsync(string name, int http1Port, int h2cPort, 
 
     await Check("WebSocket TLS (wss://)", async () =>
     {
+        if (!verifyTls) return "SKIP (TLS unavailable)";
         using var ws = new ClientWebSocket();
         ws.Options.RemoteCertificateValidationCallback = (_, _, _, _) => true;
         await ws.ConnectAsync(new Uri($"wss://127.0.0.1:{tlsQuicPort}/ws"), CancellationToken.None);
@@ -170,6 +205,7 @@ static async Task<bool> RunVerifyAsync(string name, int http1Port, int h2cPort, 
 
     await Check("WebTransport (HTTP/3 Extended CONNECT)", async () =>
     {
+        if (!verifyWt) return "SKIP (WebTransport unavailable)";
         await using var wt = await WebTransportClient.ConnectAsync("127.0.0.1", tlsQuicPort, "/wt", CancellationToken.None);
         await using var stream = await wt.OpenBidiStreamAsync(CancellationToken.None);
         await stream.WriteAsync("PING"u8.ToArray());
@@ -178,11 +214,14 @@ static async Task<bool> RunVerifyAsync(string name, int http1Port, int h2cPort, 
         return $"sessionId={wt.SessionId} streamBytes={n} seq={BitConverter.ToInt64(buf, 0)}";
     });
 
+    string? grpcBase = verifyH2c ? $"http://127.0.0.1:{h2cPort}" : (verifyH2Tls ? $"https://127.0.0.1:{tlsQuicPort}" : null);
+
     await Check("gRPC Unary (just info)", async () =>
     {
+        if (grpcBase is null) return "SKIP (HTTP/2 gRPC unavailable)";
         using var c = CreateHttpClient(HttpVersion.H20);
         byte[] reqPayload = BuildGrpcSingleFrame("INFO"u8);
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{h2cPort}/spmc.SpmcService/Unary")
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{grpcBase}/spmc.SpmcService/Unary")
         {
             Version = System.Net.HttpVersion.Version20,
             VersionPolicy = HttpVersionPolicy.RequestVersionExact,
@@ -201,9 +240,10 @@ static async Task<bool> RunVerifyAsync(string name, int http1Port, int h2cPort, 
 
     await Check("gRPC ServerStream (1-way)", async () =>
     {
+        if (grpcBase is null) return "SKIP (HTTP/2 gRPC unavailable)";
         using var c = CreateHttpClient(HttpVersion.H20);
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{h2cPort}/spmc.SpmcService/ServerStream")
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{grpcBase}/spmc.SpmcService/ServerStream")
         {
             Version = System.Net.HttpVersion.Version20,
             VersionPolicy = HttpVersionPolicy.RequestVersionExact,
@@ -223,6 +263,7 @@ static async Task<bool> RunVerifyAsync(string name, int http1Port, int h2cPort, 
 
     await Check("gRPC ClientStream (1-way)", async () =>
     {
+        if (grpcBase is null) return "SKIP (HTTP/2 gRPC unavailable)";
         using var c = CreateHttpClient(HttpVersion.H20);
         var content = new GrpcPushContent(async (stream, ct) =>
         {
@@ -231,7 +272,7 @@ static async Task<bool> RunVerifyAsync(string name, int http1Port, int h2cPort, 
             await stream.WriteAsync(f, ct);
             await stream.FlushAsync(ct);
         });
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{h2cPort}/spmc.SpmcService/ClientStream")
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{grpcBase}/spmc.SpmcService/ClientStream")
         {
             Version = System.Net.HttpVersion.Version20,
             VersionPolicy = HttpVersionPolicy.RequestVersionExact,
@@ -249,6 +290,7 @@ static async Task<bool> RunVerifyAsync(string name, int http1Port, int h2cPort, 
 
     await Check("gRPC BidiStream (2-way)", async () =>
     {
+        if (grpcBase is null) return "SKIP (HTTP/2 gRPC unavailable)";
         using var c = CreateHttpClient(HttpVersion.H20);
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(800));
         var gotFirstReply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -259,7 +301,7 @@ static async Task<bool> RunVerifyAsync(string name, int http1Port, int h2cPort, 
             await stream.FlushAsync(ct);
             await gotFirstReply.Task.WaitAsync(ct);
         });
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{h2cPort}/spmc.SpmcService/BidiStream")
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{grpcBase}/spmc.SpmcService/BidiStream")
         {
             Version = System.Net.HttpVersion.Version20,
             VersionPolicy = HttpVersionPolicy.RequestVersionExact,
@@ -301,28 +343,62 @@ static async Task RunStressSuiteAsync(
         }
     }
 
+    async Task<bool> ProbeHttpAsync(string url, HttpVersion ver)
+    {
+        try
+        {
+            using var c = CreateHttpClient(ver);
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
+            using var resp = await c.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            return resp.IsSuccessStatusCode;
+        }
+        catch { return false; }
+    }
+
+    async Task<bool> ProbeWtAsync()
+    {
+        if (tlsQuicPort <= 0) return false;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
+            await using var wt = await WebTransportClient.ConnectAsync("127.0.0.1", tlsQuicPort, "/wt", cts.Token);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    bool hasH2c = h2cPort > 0;
+    bool hasTls = tlsQuicPort > 0 && (hasH2c || await ProbeHttpAsync($"https://127.0.0.1:{tlsQuicPort}/spmc", HttpVersion.H11));
+    bool hasH2Tls = hasTls && (hasH2c || await ProbeHttpAsync($"https://127.0.0.1:{tlsQuicPort}/spmc", HttpVersion.H20));
+    bool hasH3 = hasTls && (hasH2c || await ProbeHttpAsync($"https://127.0.0.1:{tlsQuicPort}/spmc", HttpVersion.H30));
+    bool hasWt = hasH3 && (hasH2c || await ProbeWtAsync());
+
     await BenchHttpUnaryAsync("HTTP/1.1 (cleartext)", $"http://127.0.0.1:{http1Port}/spmc", HttpVersion.H11, durationSec, concurrency, Emit);
-    await BenchHttpUnaryAsync("HTTP/1.1 (TLS)", $"https://127.0.0.1:{tlsQuicPort}/spmc", HttpVersion.H11, durationSec, concurrency, Emit);
-    await BenchHttpUnaryAsync("HTTP/2 (h2c)", $"http://127.0.0.1:{h2cPort}/spmc", HttpVersion.H20, durationSec, concurrency, Emit);
-    await BenchHttpUnaryAsync("HTTP/2 (TLS h2)", $"https://127.0.0.1:{tlsQuicPort}/spmc", HttpVersion.H20, durationSec, concurrency, Emit);
-    await BenchHttpUnaryAsync("HTTP/3 (QUIC)", $"https://127.0.0.1:{tlsQuicPort}/spmc", HttpVersion.H30, durationSec, concurrency, Emit);
+    if (hasTls) await BenchHttpUnaryAsync("HTTP/1.1 (TLS)", $"https://127.0.0.1:{tlsQuicPort}/spmc", HttpVersion.H11, durationSec, concurrency, Emit);
+    if (hasH2c) await BenchHttpUnaryAsync("HTTP/2 (h2c)", $"http://127.0.0.1:{h2cPort}/spmc", HttpVersion.H20, durationSec, concurrency, Emit);
+    if (hasH2Tls) await BenchHttpUnaryAsync("HTTP/2 (TLS h2)", $"https://127.0.0.1:{tlsQuicPort}/spmc", HttpVersion.H20, durationSec, concurrency, Emit);
+    if (hasH3) await BenchHttpUnaryAsync("HTTP/3 (QUIC)", $"https://127.0.0.1:{tlsQuicPort}/spmc", HttpVersion.H30, durationSec, concurrency, Emit);
 
     await BenchHttpContinuousStreamAsync("HTTP/1.1 (cleartext stream)", $"http://127.0.0.1:{http1Port}/spmc/stream?mode=continuous", HttpVersion.H11, durationSec, concurrency, Emit);
-    await BenchHttpContinuousStreamAsync("HTTP/2 (h2c stream)", $"http://127.0.0.1:{h2cPort}/spmc/stream?mode=continuous", HttpVersion.H20, durationSec, concurrency, Emit);
-    await BenchHttpContinuousStreamAsync("HTTP/2 (TLS h2 stream)", $"https://127.0.0.1:{tlsQuicPort}/spmc/stream?mode=continuous", HttpVersion.H20, durationSec, concurrency, Emit);
-    await BenchHttpContinuousStreamAsync("HTTP/3 (QUIC stream)", $"https://127.0.0.1:{tlsQuicPort}/spmc/stream?mode=continuous", HttpVersion.H30, durationSec, concurrency, Emit);
+    if (hasH2c) await BenchHttpContinuousStreamAsync("HTTP/2 (h2c stream)", $"http://127.0.0.1:{h2cPort}/spmc/stream?mode=continuous", HttpVersion.H20, durationSec, concurrency, Emit);
+    if (hasH2Tls) await BenchHttpContinuousStreamAsync("HTTP/2 (TLS h2 stream)", $"https://127.0.0.1:{tlsQuicPort}/spmc/stream?mode=continuous", HttpVersion.H20, durationSec, concurrency, Emit);
+    if (hasH3) await BenchHttpContinuousStreamAsync("HTTP/3 (QUIC stream)", $"https://127.0.0.1:{tlsQuicPort}/spmc/stream?mode=continuous", HttpVersion.H30, durationSec, concurrency, Emit);
 
     await BenchWebSocketAsync("WebSocket (ws:// pull)", $"ws://127.0.0.1:{http1Port}/ws", false, durationSec, concurrency, Emit);
     await BenchWebSocketAsync("WebSocket (ws:// continuous)", $"ws://127.0.0.1:{http1Port}/ws?mode=stream", true, durationSec, concurrency, Emit);
-    await BenchWebSocketAsync("WebSocket (wss:// continuous)", $"wss://127.0.0.1:{tlsQuicPort}/ws?mode=stream", true, durationSec, concurrency, Emit);
+    if (hasTls) await BenchWebSocketAsync("WebSocket (wss:// continuous)", $"wss://127.0.0.1:{tlsQuicPort}/ws?mode=stream", true, durationSec, concurrency, Emit);
 
-    await BenchWebTransportAsync("WebTransport (H3 bidi pull)", tlsQuicPort, false, durationSec, concurrency, Emit);
-    await BenchWebTransportAsync("WebTransport (H3 continuous)", tlsQuicPort, true, durationSec, concurrency, Emit);
+    if (hasWt) await BenchWebTransportAsync("WebTransport (H3 bidi pull)", tlsQuicPort, false, durationSec, concurrency, Emit);
+    if (hasWt) await BenchWebTransportAsync("WebTransport (H3 continuous)", tlsQuicPort, true, durationSec, concurrency, Emit);
 
-    await BenchGrpcUnaryAsync("gRPC Unary (just info)", $"http://127.0.0.1:{h2cPort}/spmc.SpmcService/Unary", durationSec, concurrency, Emit);
-    await BenchGrpcServerStreamAsync("gRPC ServerStream (1-way)", $"http://127.0.0.1:{h2cPort}/spmc.SpmcService/ServerStream", durationSec, concurrency, Emit);
-    await BenchGrpcClientStreamAsync("gRPC ClientStream (1-way)", $"http://127.0.0.1:{h2cPort}/spmc.SpmcService/ClientStream", durationSec, concurrency, Emit);
-    await BenchGrpcBidiStreamAsync("gRPC BidiStream (2-way)", $"http://127.0.0.1:{h2cPort}/spmc.SpmcService/BidiStream", durationSec, concurrency, Emit);
+    string? grpcBase = hasH2c ? $"http://127.0.0.1:{h2cPort}" : (hasH2Tls ? $"https://127.0.0.1:{tlsQuicPort}" : null);
+    if (grpcBase is not null)
+    {
+        await BenchGrpcUnaryAsync("gRPC Unary (just info)", $"{grpcBase}/spmc.SpmcService/Unary", durationSec, concurrency, Emit);
+        await BenchGrpcServerStreamAsync("gRPC ServerStream (1-way)", $"{grpcBase}/spmc.SpmcService/ServerStream", durationSec, concurrency, Emit);
+        await BenchGrpcClientStreamAsync("gRPC ClientStream (1-way)", $"{grpcBase}/spmc.SpmcService/ClientStream", durationSec, concurrency, Emit);
+        await BenchGrpcBidiStreamAsync("gRPC BidiStream (2-way)", $"{grpcBase}/spmc.SpmcService/BidiStream", durationSec, concurrency, Emit);
+    }
 }
 
 static async Task BenchHttpUnaryAsync(

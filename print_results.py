@@ -12,6 +12,8 @@ raw_path = sys.argv[2] if len(sys.argv) > 2 else "/tmp/raw_multirun.txt"
 SPMC_SERVERS = [
     "C# Kestrel OOP",
     "C# Kestrel NativeAlloc",
+    "C# HTTP.sys OOP",
+    "C# HTTP.sys NativeAlloc",
     "Kotlin Netty Port",
     "Kotlin Performant",
     "Java Netty SPMC",
@@ -77,6 +79,8 @@ if os.path.exists(jsonl_path):
             errors_sum[key] += int(rec.get("errors", 0))
             rounds = max(rounds, len(rates[key]))
 
+    has_any_for_server = {s: any((w, s) in rates for w, _, _ in WORKLOAD_ORDER) for s in SPMC_SERVERS}
+
     table_rows = []
     for workload, unit, show_bw in WORKLOAD_ORDER:
         if not any((workload, s) in rates for s in SPMC_SERVERS):
@@ -91,8 +95,10 @@ if os.path.exists(jsonl_path):
                     row.append(f"{avg_r:,.0f} {unit} ({avg_bw:,.0f} MB/s)")
                 else:
                     row.append(f"{avg_r:,.0f} {unit}")
+            elif not has_any_for_server[s] and "HTTP.sys" in s:
+                row.append("Win-only")
             else:
-                row.append("-")
+                row.append("N/A")
         table_rows.append(row)
 
     print_box_table(
