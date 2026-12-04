@@ -13,7 +13,6 @@ import (
 	"unsafe"
 
 	"benchmark_go_spmc/pkg/common"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -38,9 +37,9 @@ type UnsafeSpmcBuffer struct {
 
 func NewUnsafeSpmcBuffer() *UnsafeSpmcBuffer {
 	totalBytes := ringCapacity * slotStride
-	mem, err := syscall.Mmap(-1, 0, totalBytes, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	mem, err := allocOffHeap(totalBytes)
 	if err != nil {
-		log.Fatalf("mmap failed: %v", err)
+		log.Fatalf("off-heap alloc failed: %v", err)
 	}
 	b := &UnsafeSpmcBuffer{
 		mem:     mem,
@@ -92,7 +91,7 @@ func (b *UnsafeSpmcBuffer) Stop() {
 	close(b.stopCh)
 	<-b.doneCh
 	if b.mem != nil {
-		_ = syscall.Munmap(b.mem)
+		freeOffHeap(b.mem)
 		b.mem = nil
 	}
 }
@@ -187,7 +186,7 @@ func reusePortConfig() net.ListenConfig {
 		Control: func(network, address string, c syscall.RawConn) error {
 			var opErr error
 			if err := c.Control(func(fd uintptr) {
-				opErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
+				opErr = setReusePort(int(fd))
 			}); err != nil {
 				return err
 			}

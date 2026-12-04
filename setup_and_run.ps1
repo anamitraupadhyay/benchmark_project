@@ -30,6 +30,10 @@ Write-Host "==========================================================" -Foregro
 
 # 1. .NET 10 SDK
 $DotnetDir = Join-Path $env:USERPROFILE ".dotnet"
+if (-not (Test-Path (Join-Path $DotnetDir "dotnet.exe"))) {
+    $dotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
+    if ($dotnetCmd) { $DotnetDir = Split-Path $dotnetCmd.Source }
+}
 $env:DOTNET_ROOT = $DotnetDir
 $env:Path = "$DotnetDir;$env:Path"
 $hasDotnet10 = $false
@@ -131,14 +135,16 @@ Pop-Location
 
 $hasBombard = $false
 if (Get-Command gcc -ErrorAction SilentlyContinue) {
-    & gcc bombard.c -o bombard.exe -lws2_32 -O3 2>$null
+    & gcc bombard_win.c -o bombard.exe -lws2_32 -O3
     if ($LASTEXITCODE -eq 0) { $hasBombard = $true }
 }
 
 $ClientExe = Join-Path $RootDir "bench_client\bin\Release\net10.0\bench_client.exe"
 $JarPath = Join-Path $RootDir "kotlin_servers\target\kotlin-netty-benchmark-1.0-SNAPSHOT.jar"
 $JsonlOut = Join-Path $env:TEMP "spmc_multirun_win.jsonl"
+$RawOut = Join-Path $env:TEMP "raw_multirun_win.txt"
 if (Test-Path $JsonlOut) { Remove-Item $JsonlOut -Force }
+if (Test-Path $RawOut) { Remove-Item $RawOut -Force }
 
 function Wait-ForPort([int]$Port) {
     for ($i = 0; $i -lt 50; $i++) {
@@ -158,6 +164,9 @@ function Invoke-SpmcTarget([string]$Name, [int]$P1, [int]$P2, [int]$P3, [string]
     try {
         if (-not (Wait-ForPort $P1)) { throw "Server $Name failed to bind port $P1" }
         & $ClientExe stress $Name $P1 $P2 $P3 $Duration $Concurrency $JsonlOut
+    } catch {
+        Write-Host "[SKIP] $Name : $_" -ForegroundColor Yellow
+        return
     } finally {
         if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
     }
@@ -167,6 +176,41 @@ function Invoke-SpmcTarget([string]$Name, [int]$P1, [int]$P2, [int]$P3, [string]
         if ($m.Maximum) { $peakProd = $m.Maximum }
     }
     Add-Content -Path $JsonlOut -Value "{`"server`":`"$Name`",`"workload`":`"SPMC Single-Producer Peak`",`"rate`":$peakProd,`"unit`":`"msg/s`",`"mbps`":0,`"errors`":0}"
+    Start-Sleep -Seconds 2
+}
+
+function Invoke-RawTarget([string]$Name, [int]$Port, [string]$Exe, [string[]]$ArgList, [string]$LogFile) {
+    $spa = @{
+        FilePath               = $Exe
+        RedirectStandardOutput = $LogFile
+        RedirectStandardError  = "$LogFile.err"
+        PassThru               = $true
+        NoNewWindow            = $true
+    }
+    if ($ArgList -and $ArgList.Count -gt 0) { $spa['ArgumentList'] = $ArgList }
+    $proc = Start-Process @spa
+    try {
+        if (-not (Wait-ForPort $Port)) { throw "Raw server $Name failed to bind :$Port" }
+        $bomb = Start-Process -FilePath (Join-Path $RootDir "bombard.exe") -ArgumentList "$Port" -PassThru -NoNewWindow -RedirectStandardOutput "$LogFile.bomb" -RedirectStandardError "$LogFile.bomberr"
+        Start-Sleep -Seconds $RawDuration
+        if (-not $bomb.HasExited) { Stop-Process -Id $bomb.Id -Force -ErrorAction SilentlyContinue }
+    } catch {
+        Write-Host "[SKIP] Raw $Name : $_" -ForegroundColor Yellow
+        return
+    } finally {
+        if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+    }
+    Start-Sleep -Seconds 1
+    $logFiles = @($LogFile, "$LogFile.err") | Where-Object { Test-Path $_ }
+    if ($logFiles.Count -gt 0) {
+        $thr = @(Select-String -Path $logFiles -Pattern 'Throughput: (\d+)' | ForEach-Object { [double]$_.Matches[0].Groups[1].Value } | Where-Object { $_ -gt 1000 })
+        $peak = 0; $sum = 0.0; $cnt = 0
+        foreach ($v in $thr) { $sum += $v; $cnt++; if ($v -gt $peak) { $peak = $v } }
+        $avg = if ($cnt -gt 0) { $sum / $cnt } else { 0 }
+        $errs = @(Select-String -Path $logFiles -Pattern 'Total Errors: (\d+)' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value })
+        $errCount = if ($errs.Count -gt 0) { $errs[-1] } else { 0 }
+        Add-Content -Path $RawOut -Value "$Name|$([math]::Round($peak)) $([math]::Round($avg))|$errCount"
+    }
     Start-Sleep -Seconds 2
 }
 
@@ -254,10 +298,31 @@ for ($round = 1; $round -le $Runs; $round++) {
     }
 }
 
+if ($hasBombard) {
+    for ($round = 1; $round -le $Runs; $round++) {
+        Write-Host "`n##########################################################" -ForegroundColor Magenta
+        Write-Host "  RAW-TCP ROUND $round / $Runs (Rotated Server Order)   " -ForegroundColor Magenta
+        Write-Host "##########################################################" -ForegroundColor Magenta
+
+        for ($offset = 0; $offset -lt 5; $offset++) {
+            $idx = ($offset + $round - 1) % 5
+            switch ($idx) {
+                0 { Invoke-RawTarget "Go Safe" 8080 (Join-Path $RootDir "go-server-safe.exe") @() "$env:TEMP\w_r${round}_raw_gosafe.log" }
+                1 { Invoke-RawTarget "Go Unsafe" 8082 (Join-Path $RootDir "go-server-unsafe.exe") @() "$env:TEMP\w_r${round}_raw_gounsafe.log" }
+                2 { Invoke-RawTarget "Java 21 Netty" 8081 "java" @("-jar",(Join-Path $RootDir "target\netty-echo-1.0-SNAPSHOT.jar")) "$env:TEMP\w_r${round}_raw_java.log" }
+                3 { Invoke-RawTarget "C# Idiomatic" 8083 (Join-Path $RootDir "bin_safe_win\csharp_safe.exe") @() "$env:TEMP\w_r${round}_raw_cssafe.log" }
+                4 { Invoke-RawTarget "C# Frankenstein" 8084 (Join-Path $RootDir "bin_frank_win\csharp_frankenstein.exe") @() "$env:TEMP\w_r${round}_raw_csfrank.log" }
+            }
+        }
+    }
+} else {
+    Write-Host "[SKIP] bombard.exe not built; raw-TCP baseline skipped." -ForegroundColor Yellow
+}
+
 if (Get-Command python3 -ErrorAction SilentlyContinue) {
-    & python3 (Join-Path $RootDir "print_results.py") $JsonlOut
+    & python3 (Join-Path $RootDir "print_results.py") $JsonlOut $RawOut
 } elseif (Get-Command python -ErrorAction SilentlyContinue) {
-    & python (Join-Path $RootDir "print_results.py") $JsonlOut
+    & python (Join-Path $RootDir "print_results.py") $JsonlOut $RawOut
 } else {
     Write-Host "`n=== AVERAGED MULTI-PROTOCOL SPMC RESULTS ($Runs RUNS) ===" -ForegroundColor Green
     $rows = Get-Content $JsonlOut | ForEach-Object { $_ | ConvertFrom-Json }
